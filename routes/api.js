@@ -1,5 +1,5 @@
 const express = require('express');
-const { sql, poolPromise } = require('../db');
+const { pool } = require('../db');
 
 const router = express.Router();
 const TABLES = {
@@ -32,53 +32,58 @@ class ApiError extends Error {
 }
 
 function quoteIdentifier(identifier) {
-  return `[${identifier.replace(/]/g, ']]')}]`;
+  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 function tableIdentifier(table) {
   if (!Object.values(TABLES).includes(table)) {
     throw new ApiError(400, 'Objek database tidak diizinkan.', 'INVALID_OBJECT');
   }
-  return `[dbo].${quoteIdentifier(table)}`;
+  return `${quoteIdentifier('public')}.${quoteIdentifier(table)}`;
+}
+
+function routineIdentifier(routine) {
+  if (!['sp_assign_struktur_gaji', 'sp_hitung_payroll_bulanan'].includes(routine)) {
+    throw new ApiError(400, 'Prosedur database tidak diizinkan.', 'INVALID_ROUTINE');
+  }
+  return `${quoteIdentifier('public')}.${quoteIdentifier(routine)}`;
 }
 
 async function getColumns(table) {
-  const pool = await poolPromise;
-  const result = await pool
-    .request()
-    .input('objectName', sql.NVarChar(128), table)
-    .query(`
-      SELECT
-        c.name AS name,
-        t.name AS typeName,
-        c.max_length AS maxLength,
-        c.precision AS precision,
-        c.scale AS scale,
-        c.is_nullable AS isNullable,
-        c.is_identity AS isIdentity,
-        c.is_computed AS isComputed,
-        CONVERT(bit, CASE WHEN c.default_object_id = 0 THEN 0 ELSE 1 END) AS hasDefault,
-        CONVERT(bit, CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END) AS isPrimaryKey
-      FROM sys.objects AS o
-      INNER JOIN sys.schemas AS s ON s.schema_id = o.schema_id
-      INNER JOIN sys.columns AS c ON c.object_id = o.object_id
-      INNER JOIN sys.types AS t ON t.user_type_id = c.user_type_id
-      LEFT JOIN (
-        SELECT ic.object_id, ic.column_id
-        FROM sys.indexes AS i
-        INNER JOIN sys.index_columns AS ic
-          ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-        WHERE i.is_primary_key = 1
-      ) AS pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
-      WHERE s.name = N'dbo' AND o.name = @objectName
-        AND o.type IN (N'U', N'V')
-      ORDER BY c.column_id;
-    `);
+  const result = await pool.query(`
+    SELECT
+      columns.column_name AS name,
+      columns.data_type AS "typeName",
+      columns.character_maximum_length AS "maxLength",
+      columns.numeric_precision AS precision,
+      columns.numeric_scale AS scale,
+      (columns.is_nullable = 'YES') AS "isNullable",
+      (columns.is_identity = 'YES') AS "isIdentity",
+      (columns.is_generated <> 'NEVER') AS "isComputed",
+      (columns.column_default IS NOT NULL) AS "hasDefault",
+      EXISTS (
+        SELECT 1
+        FROM information_schema.table_constraints AS constraints
+        INNER JOIN information_schema.key_column_usage AS keys
+          ON keys.constraint_catalog = constraints.constraint_catalog
+          AND keys.constraint_schema = constraints.constraint_schema
+          AND keys.constraint_name = constraints.constraint_name
+          AND keys.table_schema = columns.table_schema
+          AND keys.table_name = columns.table_name
+        WHERE constraints.constraint_type = 'PRIMARY KEY'
+          AND constraints.table_schema = columns.table_schema
+          AND constraints.table_name = columns.table_name
+          AND keys.column_name = columns.column_name
+      ) AS "isPrimaryKey"
+    FROM information_schema.columns AS columns
+    WHERE columns.table_schema = $1 AND columns.table_name = $2
+    ORDER BY columns.ordinal_position;
+  `, ['public', table]);
 
-  if (result.recordset.length === 0) {
-    throw new ApiError(404, `Tabel atau view dbo.${table} tidak ditemukan.`, 'OBJECT_NOT_FOUND');
+  if (result.rows.length === 0) {
+    throw new ApiError(404, `Tabel atau view public.${table} tidak ditemukan.`, 'OBJECT_NOT_FOUND');
   }
-  return result.recordset;
+  return result.rows;
 }
 
 function findColumn(columns, candidates) {
@@ -103,72 +108,15 @@ function getPrimaryKey(columns, candidates = []) {
   throw new ApiError(500, 'Primary key tabel tidak dapat dikenali.', 'PRIMARY_KEY_NOT_FOUND');
 }
 
-function sqlType(column) {
-  const name = column.typeName.toLowerCase();
-  const length = column.maxLength === -1
-    ? sql.MAX
-    : name.startsWith('n')
-      ? Math.max(1, Math.floor(column.maxLength / 2))
-      : Math.max(1, column.maxLength);
-
-  switch (name) {
-    case 'bigint': return sql.BigInt;
-    case 'int': return sql.Int;
-    case 'smallint': return sql.SmallInt;
-    case 'tinyint': return sql.TinyInt;
-    case 'bit': return sql.Bit;
-    case 'decimal':
-    case 'numeric': return sql.Decimal(column.precision, column.scale);
-    case 'money': return sql.Money;
-    case 'smallmoney': return sql.SmallMoney;
-    case 'float': return sql.Float;
-    case 'real': return sql.Real;
-    case 'date': return sql.Date;
-    case 'datetime': return sql.DateTime;
-    case 'datetime2': return sql.DateTime2(column.scale);
-    case 'smalldatetime': return sql.SmallDateTime;
-    case 'time': return sql.Time(column.scale);
-    case 'uniqueidentifier': return sql.UniqueIdentifier;
-    case 'char': return sql.Char(length);
-    case 'nchar': return sql.NChar(length);
-    case 'varchar': return sql.VarChar(length);
-    case 'nvarchar': return sql.NVarChar(length);
-    case 'text': return sql.Text;
-    case 'ntext': return sql.NText;
-    case 'binary': return sql.Binary(length);
-    case 'varbinary': return sql.VarBinary(length);
-    case 'image': return sql.Image;
-    default: return sql.NVarChar(sql.MAX);
-  }
-}
-
-function sqlTypeDeclaration(column) {
-  const name = column.typeName.toLowerCase();
-  const length = column.maxLength === -1
-    ? 'MAX'
-    : name.startsWith('n')
-      ? Math.max(1, Math.floor(column.maxLength / 2))
-      : Math.max(1, column.maxLength);
-  if (['bigint', 'int', 'smallint', 'tinyint', 'bit', 'money', 'smallmoney', 'float', 'real', 'date', 'datetime', 'smalldatetime', 'uniqueidentifier'].includes(name)) {
-    return name;
-  }
-  if (name === 'decimal' || name === 'numeric') return `${name}(${column.precision}, ${column.scale})`;
-  if (name === 'datetime2' || name === 'time') return `${name}(${column.scale})`;
-  if (['char', 'nchar', 'varchar', 'nvarchar', 'binary', 'varbinary'].includes(name)) {
-    return `${name}(${length})`;
-  }
-  throw new ApiError(500, 'Tipe primary key tidak didukung untuk operasi database ini.', 'UNSUPPORTED_KEY_TYPE');
-}
-
 function normalizeValue(column, value) {
   if (value === null || value === undefined) return null;
   const typeName = column.typeName.toLowerCase();
-  if (typeName === 'bit') {
+  if (typeName === 'boolean' || typeName === 'bit') {
     if (value === true || value === 1 || (typeof value === 'string' && ['1', 'true'].includes(value.trim().toLowerCase()))) return true;
     if (value === false || value === 0 || (typeof value === 'string' && ['0', 'false'].includes(value.trim().toLowerCase()))) return false;
     throw new ApiError(400, `Nilai ${column.name} harus berupa boolean.`, 'INVALID_VALUE');
   }
-  if (['date', 'datetime', 'datetime2', 'smalldatetime'].includes(typeName) && typeof value === 'string') {
+  if (['date', 'timestamp without time zone', 'timestamp with time zone'].includes(typeName) && typeof value === 'string') {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
       throw new ApiError(400, `Format tanggal ${column.name} tidak valid.`, 'INVALID_VALUE');
@@ -176,10 +124,6 @@ function normalizeValue(column, value) {
     return date;
   }
   return value;
-}
-
-function bindColumn(request, parameter, column, value) {
-  request.input(parameter, sqlType(column), normalizeValue(column, value));
 }
 
 function writableColumns(columns) {
@@ -206,49 +150,17 @@ async function insertRecord(table, columns, values) {
     throw new ApiError(400, `Kolom tidak dapat ditulis: ${unknown.join(', ')}.`, 'INVALID_COLUMNS');
   }
 
-  const pool = await poolPromise;
-  const request = pool.request();
-  if (table === TABLES.karyawan && !primaryKey.isIdentity) {
-    throw new ApiError(500, 'Kolom id_karyawan harus berupa identity untuk membuat karyawan.', 'SCHEMA_MISMATCH');
-  }
-  const insertedKey = table === TABLES.karyawan
-    ? ''
-    : `OUTPUT INSERTED.${quoteIdentifier(primaryKey.name)} INTO @inserted ([recordId])`;
-  const selectInserted = `
-    SELECT target.*
-    FROM ${tableIdentifier(table)} AS target
-    INNER JOIN @inserted AS inserted
-      ON target.${quoteIdentifier(primaryKey.name)} = inserted.[recordId];
-  `;
   const names = entries.map(([name]) => quoteIdentifier(name));
   const parameters = entries.map(([name], index) => {
     const column = columns.find((item) => item.name === name);
-    bindColumn(request, `value${index}`, column, values[name]);
-    return `@value${index}`;
+    values[name] = normalizeValue(column, values[name]);
+    return `$${index + 1}`;
   });
-  const insertStatement = entries.length === 0
-    ? `INSERT INTO ${tableIdentifier(table)} ${insertedKey} DEFAULT VALUES;`
-    : `INSERT INTO ${tableIdentifier(table)} (${names.join(', ')}) ${insertedKey} VALUES (${parameters.join(', ')});`;
-  let query;
-  if (table === TABLES.karyawan) {
-    const identityType = sqlTypeDeclaration(primaryKey);
-    query = `
-      DECLARE @insertedId ${identityType};
-      ${insertStatement}
-      SELECT @insertedId = CONVERT(${identityType}, SCOPE_IDENTITY());
-      SELECT *
-      FROM ${tableIdentifier(table)}
-      WHERE ${quoteIdentifier(primaryKey.name)} = @insertedId;
-    `;
-  } else {
-    query = `
-      DECLARE @inserted TABLE ([recordId] ${sqlTypeDeclaration(primaryKey)});
-      ${insertStatement}
-      ${selectInserted}
-    `;
-  }
-  const result = await request.query(query);
-  return result.recordset[0];
+  const query = entries.length === 0
+    ? `INSERT INTO ${tableIdentifier(table)} DEFAULT VALUES RETURNING *`
+    : `INSERT INTO ${tableIdentifier(table)} (${names.join(', ')}) VALUES (${parameters.join(', ')}) RETURNING *`;
+  const result = await pool.query(query, entries.map(([name]) => values[name]));
+  return result.rows[0];
 }
 
 function pickBodyValue(body, aliases) {
@@ -311,37 +223,37 @@ for (const [resource, table] of Object.entries(RESOURCES)) {
   router.get(`/${resource}`, asyncRoute(async (req, res) => {
     const columns = await getColumns(table);
     const primaryKey = getPrimaryKey(columns, getIdCandidates(table));
-    const request = (await poolPromise).request();
     let activeFilter = '';
+    const values = [];
     if (resource === 'karyawan') {
       const statusColumn = findColumn(columns, ['status_karyawan']);
       const activeColumn = findColumn(columns, ['status_aktif', 'is_active', 'is_aktif', 'aktif']);
       if (statusColumn) {
-        bindColumn(request, 'inactiveStatus', statusColumn, 'NONAKTIF');
-        activeFilter = `WHERE (${quoteIdentifier(statusColumn.name)} IS NULL OR UPPER(${quoteIdentifier(statusColumn.name)}) <> UPPER(@inactiveStatus))`;
+        values.push('NONAKTIF');
+        activeFilter = `WHERE (${quoteIdentifier(statusColumn.name)} IS NULL OR UPPER(${quoteIdentifier(statusColumn.name)}) <> UPPER($1))`;
       } else if (activeColumn) {
-        request.input('active', sql.Bit, true);
-        activeFilter = `WHERE ${quoteIdentifier(activeColumn.name)} = @active`;
+        values.push(true);
+        activeFilter = `WHERE ${quoteIdentifier(activeColumn.name)} = $1`;
       } else {
         throw new ApiError(500, 'Kolom status karyawan tidak ditemukan untuk memfilter data nonaktif.', 'SCHEMA_MISMATCH');
       }
     }
-    const result = await request.query(
-      `SELECT TOP (500) * FROM ${tableIdentifier(table)} ${activeFilter} ORDER BY ${quoteIdentifier(primaryKey.name)} DESC;`,
+    const result = await pool.query(
+      `SELECT * FROM ${tableIdentifier(table)} ${activeFilter} ORDER BY ${quoteIdentifier(primaryKey.name)} DESC LIMIT 500`,
+      values,
     );
-    res.json({ data: result.recordset });
+    res.json({ data: result.rows });
   }));
 
   router.get(`/${resource}/:id`, asyncRoute(async (req, res) => {
     const columns = await getColumns(table);
     const primaryKey = getPrimaryKey(columns, getIdCandidates(table));
-    const request = (await poolPromise).request();
-    bindColumn(request, 'id', primaryKey, req.params.id);
-    const result = await request.query(
-      `SELECT * FROM ${tableIdentifier(table)} WHERE ${quoteIdentifier(primaryKey.name)} = @id;`,
+    const result = await pool.query(
+      `SELECT * FROM ${tableIdentifier(table)} WHERE ${quoteIdentifier(primaryKey.name)} = $1`,
+      [normalizeValue(primaryKey, req.params.id)],
     );
-    if (!result.recordset[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
-    res.json({ data: result.recordset[0] });
+    if (!result.rows[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
+    res.json({ data: result.rows[0] });
   }));
 
   router.post(`/${resource}`, asyncRoute(async (req, res) => {
@@ -363,31 +275,20 @@ for (const [resource, table] of Object.entries(RESOURCES)) {
     }
     if (entries.length === 0) throw new ApiError(400, 'Tidak ada perubahan yang dikirim.', 'EMPTY_UPDATE');
 
-    const request = (await poolPromise).request();
-    const assignments = entries.map(([name, value], index) => {
+    const values = entries.map(([name, value]) => {
       const column = columns.find((item) => item.name === name);
-      bindColumn(request, `value${index}`, column, value);
-      return `${quoteIdentifier(name)} = @value${index}`;
+      return normalizeValue(column, value);
     });
-    bindColumn(request, 'id', primaryKey, req.params.id);
-    const updateStatement = `UPDATE ${tableIdentifier(table)} SET ${assignments.join(', ')} WHERE ${quoteIdentifier(primaryKey.name)} = @id;`;
-    const result = await request.query(
-      table === TABLES.karyawan
-        ? `${updateStatement} SELECT * FROM ${tableIdentifier(table)} WHERE ${quoteIdentifier(primaryKey.name)} = @id;`
-        : `
-          DECLARE @updated TABLE ([recordId] ${sqlTypeDeclaration(primaryKey)});
-          UPDATE ${tableIdentifier(table)}
-          SET ${assignments.join(', ')}
-          OUTPUT INSERTED.${quoteIdentifier(primaryKey.name)} INTO @updated ([recordId])
-          WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-          SELECT target.*
-          FROM ${tableIdentifier(table)} AS target
-          INNER JOIN @updated AS updated
-            ON target.${quoteIdentifier(primaryKey.name)} = updated.[recordId];
-        `,
+    const assignments = entries.map(([name], index) =>
+      `${quoteIdentifier(name)} = $${index + 1}`,
     );
-    if (!result.recordset[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
-    res.json({ data: result.recordset[0], message: 'Data berhasil diperbarui.' });
+    values.push(normalizeValue(primaryKey, req.params.id));
+    const result = await pool.query(
+      `UPDATE ${tableIdentifier(table)} SET ${assignments.join(', ')} WHERE ${quoteIdentifier(primaryKey.name)} = $${values.length} RETURNING *`,
+      values,
+    );
+    if (!result.rows[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
+    res.json({ data: result.rows[0], message: 'Data berhasil diperbarui.' });
   }));
 
   router.delete(`/${resource}/:id`, asyncRoute(async (req, res) => {
@@ -399,71 +300,38 @@ for (const [resource, table] of Object.entries(RESOURCES)) {
       if (!statusColumn || !activeColumn) {
         throw new ApiError(500, 'Kolom status_karyawan atau status_aktif tidak ditemukan.', 'SCHEMA_MISMATCH');
       }
-      const request = (await poolPromise).request();
-      bindColumn(request, 'id', primaryKey, req.params.id);
-      bindColumn(request, 'inactiveStatus', statusColumn, 'NONAKTIF');
-      bindColumn(request, 'inactiveFlag', activeColumn, 0);
-      const result = await request.query(`
+      const result = await pool.query(`
         UPDATE ${tableIdentifier(table)}
-        SET ${quoteIdentifier(statusColumn.name)} = @inactiveStatus,
-            ${quoteIdentifier(activeColumn.name)} = @inactiveFlag
-        WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-        SELECT *
-        FROM ${tableIdentifier(table)}
-        WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-      `);
-      if (!result.recordset[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
+        SET ${quoteIdentifier(statusColumn.name)} = $1,
+            ${quoteIdentifier(activeColumn.name)} = $2
+        WHERE ${quoteIdentifier(primaryKey.name)} = $3
+        RETURNING *
+      `, ['NONAKTIF', false, normalizeValue(primaryKey, req.params.id)]);
+      if (!result.rows[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
       return res.json({
-        data: result.recordset[0],
+        data: result.rows[0],
         message: 'Data karyawan berhasil dihapus (dinonaktifkan).',
       });
     }
     const activeColumn = findColumn(columns, ['is_active', 'is_aktif', 'status_aktif', 'aktif']);
-    const canSoftDelete = activeColumn && activeColumn.typeName.toLowerCase() === 'bit';
-    const request = (await poolPromise).request();
-    bindColumn(request, 'id', primaryKey, req.params.id);
-    let query;
+    const canSoftDelete = activeColumn && ['boolean', 'bit'].includes(activeColumn.typeName.toLowerCase());
+    let result;
     if (canSoftDelete) {
-      request.input('active', sql.Bit, false);
-      query = `
-        DECLARE @updated TABLE ([recordId] ${sqlTypeDeclaration(primaryKey)});
+      result = await pool.query(`
         UPDATE ${tableIdentifier(table)}
-        SET ${quoteIdentifier(activeColumn.name)} = @active
-        OUTPUT INSERTED.${quoteIdentifier(primaryKey.name)} INTO @updated ([recordId])
-        WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-        SELECT target.*
-        FROM ${tableIdentifier(table)} AS target
-        INNER JOIN @updated AS updated
-          ON target.${quoteIdentifier(primaryKey.name)} = updated.[recordId];
-      `;
+        SET ${quoteIdentifier(activeColumn.name)} = $1
+        WHERE ${quoteIdentifier(primaryKey.name)} = $2
+        RETURNING *
+      `, [false, normalizeValue(primaryKey, req.params.id)]);
     } else {
-      query = `
-        IF OBJECT_ID('tempdb..#deletedRecord') IS NOT NULL DROP TABLE #deletedRecord;
-        SET XACT_ABORT ON;
-        BEGIN TRY
-          BEGIN TRANSACTION;
-          SELECT * INTO #deletedRecord
-          FROM ${tableIdentifier(table)} WITH (UPDLOCK, HOLDLOCK)
-          WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-          DELETE FROM ${tableIdentifier(table)}
-          WHERE ${quoteIdentifier(primaryKey.name)} = @id;
-          COMMIT TRANSACTION;
-          SELECT * FROM #deletedRecord;
-          DROP TABLE #deletedRecord;
-          SET XACT_ABORT OFF;
-        END TRY
-        BEGIN CATCH
-          IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
-          IF OBJECT_ID('tempdb..#deletedRecord') IS NOT NULL DROP TABLE #deletedRecord;
-          SET XACT_ABORT OFF;
-          THROW;
-        END CATCH;
-      `;
+      result = await pool.query(
+        `DELETE FROM ${tableIdentifier(table)} WHERE ${quoteIdentifier(primaryKey.name)} = $1 RETURNING *`,
+        [normalizeValue(primaryKey, req.params.id)],
+      );
     }
-    const result = await request.query(query);
-    if (!result.recordset[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
+    if (!result.rows[0]) throw new ApiError(404, 'Data tidak ditemukan.', 'RECORD_NOT_FOUND');
     res.json({
-      data: result.recordset[0],
+      data: result.rows[0],
       message: canSoftDelete ? 'Data berhasil dinonaktifkan.' : 'Data berhasil dihapus.',
     });
   }));
@@ -474,42 +342,27 @@ router.get('/struktur-gaji/schema', asyncRoute(async (req, res) => {
 }));
 
 router.post('/struktur-gaji/assign-all', asyncRoute(async (req, res) => {
-  const result = await (await poolPromise).request().query(`
-    SET NOCOUNT ON;
-    DECLARE @employeeId INT;
-    DECLARE @fetchStatus INT;
-    DECLARE @processedCount INT = 0;
-    DECLARE active_employees CURSOR LOCAL FAST_FORWARD FOR
-      SELECT id_karyawan
-      FROM dbo.karyawan
-      WHERE status_karyawan = 'AKTIF';
-
-    BEGIN TRY
-      OPEN active_employees;
-      FETCH NEXT FROM active_employees INTO @employeeId;
-      SET @fetchStatus = @@FETCH_STATUS;
-
-      WHILE @fetchStatus = 0
-      BEGIN
-        EXEC dbo.sp_assign_struktur_gaji @p_id_karyawan = @employeeId;
-        SET @processedCount = @processedCount + 1;
-        FETCH NEXT FROM active_employees INTO @employeeId;
-        SET @fetchStatus = @@FETCH_STATUS;
-      END;
-
-      CLOSE active_employees;
-      DEALLOCATE active_employees;
-    END TRY
-    BEGIN CATCH
-      IF CURSOR_STATUS('local', 'active_employees') >= 0 CLOSE active_employees;
-      IF CURSOR_STATUS('local', 'active_employees') > -3 DEALLOCATE active_employees;
-      THROW;
-    END CATCH;
-
-    SELECT @processedCount AS [karyawan_diproses];
-  `);
+  const employees = await pool.query(`
+    SELECT id_karyawan
+    FROM ${tableIdentifier(TABLES.karyawan)}
+    WHERE status_karyawan = $1
+    ORDER BY id_karyawan
+  `, ['AKTIF']);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const employee of employees.rows) {
+      await client.query(`CALL ${routineIdentifier('sp_assign_struktur_gaji')}($1)`, [employee.id_karyawan]);
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
   res.json({
-    data: result.recordset || [],
+    data: [{ karyawan_diproses: employees.rowCount }],
     message: 'Auto-assign struktur gaji untuk seluruh karyawan aktif selesai.',
   });
 }));
@@ -521,12 +374,11 @@ router.get('/struktur-gaji/:id_karyawan', asyncRoute(async (req, res) => {
   if (!employeeColumn) {
     throw new ApiError(500, 'View vw_struktur_gaji_aktif tidak memiliki kolom ID karyawan yang dikenali.', 'SCHEMA_MISMATCH');
   }
-  const request = (await poolPromise).request();
-  bindColumn(request, 'employeeId', employeeColumn, req.params.id_karyawan);
-  const result = await request.query(
-    `SELECT * FROM ${tableIdentifier(view)} WHERE ${quoteIdentifier(employeeColumn.name)} = @employeeId;`,
+  const result = await pool.query(
+    `SELECT * FROM ${tableIdentifier(view)} WHERE ${quoteIdentifier(employeeColumn.name)} = $1`,
+    [normalizeValue(employeeColumn, req.params.id_karyawan)],
   );
-  res.json({ data: result.recordset });
+  res.json({ data: result.rows });
 }));
 
 router.post('/struktur-gaji', asyncRoute(async (req, res) => {
@@ -585,12 +437,11 @@ router.post('/struktur-gaji', asyncRoute(async (req, res) => {
 router.post('/struktur-gaji/auto-assign/:id_karyawan', asyncRoute(async (req, res) => {
   const columns = await getColumns(TABLES.karyawan);
   const employeeKey = getPrimaryKey(columns, getIdCandidates(TABLES.karyawan));
-  const request = (await poolPromise).request();
-  bindColumn(request, 'employeeId', employeeKey, req.params.id_karyawan);
-  const result = await request.query(
-    'EXEC dbo.sp_assign_struktur_gaji @p_id_karyawan = @employeeId;',
+  await pool.query(
+    `CALL ${routineIdentifier('sp_assign_struktur_gaji')}($1)`,
+    [normalizeValue(employeeKey, req.params.id_karyawan)],
   );
-  res.json({ data: result.recordset || [], message: 'Struktur gaji berhasil dibuat dari matriks tarif.' });
+  res.json({ data: [], message: 'Struktur gaji berhasil dibuat dari matriks tarif.' });
 }));
 
 router.get('/periode/schema', asyncRoute(async (req, res) => {
@@ -600,10 +451,10 @@ router.get('/periode/schema', asyncRoute(async (req, res) => {
 router.get('/periode', asyncRoute(async (req, res) => {
   const columns = await getColumns(TABLES.periode_payroll);
   const primaryKey = getPrimaryKey(columns, getIdCandidates(TABLES.periode_payroll));
-  const result = await (await poolPromise)
-    .request()
-    .query(`SELECT TOP (500) * FROM ${tableIdentifier(TABLES.periode_payroll)} ORDER BY ${quoteIdentifier(primaryKey.name)} DESC;`);
-  res.json({ data: result.recordset });
+  const result = await pool.query(
+    `SELECT * FROM ${tableIdentifier(TABLES.periode_payroll)} ORDER BY ${quoteIdentifier(primaryKey.name)} DESC LIMIT 500`,
+  );
+  res.json({ data: result.rows });
 }));
 
 router.post('/periode', asyncRoute(async (req, res) => {
@@ -684,6 +535,7 @@ router.post('/payroll/apply-thr', asyncRoute(async (req, res) => {
   const structureAmount = requireColumn(structureColumns, ['nominal', 'amount'], 'nominal struktur gaji');
   const structureEffectiveDate = requireColumn(structureColumns, ['tanggal_efektif', 'tanggal_mulai', 'effective_from'], 'tanggal efektif struktur gaji');
   const structureActive = requireColumn(structureColumns, ['is_aktif', 'is_active', 'aktif'], 'status aktif struktur gaji');
+  const structureKey = getPrimaryKey(structureColumns, getIdCandidates(TABLES.struktur_gaji_karyawan));
   const componentKey = requireColumn(componentColumns, ['id_komponen', 'id_komponen_gaji', 'id'], 'id komponen gaji');
   const componentCode = requireColumn(componentColumns, ['kode_komponen', 'code'], 'kode komponen gaji');
   const componentType = requireColumn(componentColumns, ['jenis_komponen', 'direction'], 'jenis komponen gaji');
@@ -691,25 +543,21 @@ router.post('/payroll/apply-thr', asyncRoute(async (req, res) => {
   const componentTax = requireColumn(componentColumns, ['perlakuan_pajak', 'tax_treatment'], 'perlakuan pajak komponen');
   const componentBpjs = requireColumn(componentColumns, ['perlakuan_bpjs', 'bpjs_treatment'], 'perlakuan BPJS komponen');
   const structureTariff = findColumn(structureColumns, ['id_tarif', 'id_tarif_gaji_jabatan', 'tariff_id']);
-
   const code = thrType === 'MUSLIM' ? 'THR_MUSLIM' : 'THR_NON_MUSLIM';
-  const pool = await poolPromise;
-  const transaction = new sql.Transaction(pool);
-  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  const client = await pool.connect();
   let payrollStatus;
-  let transactionCompleted = false;
   try {
-    const periodRequest = new sql.Request(transaction);
-    bindColumn(periodRequest, 'periodId', periodKey, periodId);
-    const periodResult = await periodRequest.query(`
+    await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+    const periodResult = await client.query(`
       SELECT
-        ${quoteIdentifier(periodMonth.name)} AS [bulan],
-        ${quoteIdentifier(periodYear.name)} AS [tahun],
-        ${quoteIdentifier(periodStatus.name)} AS [status_payroll]
-      FROM ${tableIdentifier(TABLES.periode_payroll)} WITH (UPDLOCK, HOLDLOCK)
-      WHERE ${quoteIdentifier(periodKey.name)} = @periodId;
-    `);
-    const period = periodResult.recordset[0];
+        ${quoteIdentifier(periodMonth.name)} AS "bulan",
+        ${quoteIdentifier(periodYear.name)} AS "tahun",
+        ${quoteIdentifier(periodStatus.name)} AS "status_payroll"
+      FROM ${tableIdentifier(TABLES.periode_payroll)}
+      WHERE ${quoteIdentifier(periodKey.name)} = $1
+      FOR UPDATE
+    `, [normalizeValue(periodKey, periodId)]);
+    const period = periodResult.rows[0];
     if (!period) throw new ApiError(404, 'Periode payroll tidak ditemukan.', 'RECORD_NOT_FOUND');
     payrollStatus = String(period.status_payroll || '').trim().toUpperCase();
     if (!['DRAFT', 'CALCULATED'].includes(payrollStatus)) {
@@ -722,18 +570,17 @@ router.post('/payroll/apply-thr', asyncRoute(async (req, res) => {
       throw new ApiError(500, 'Bulan atau tahun periode payroll tidak valid.', 'INVALID_PERIOD');
     }
     const effectiveDate = `${year}-${String(month).padStart(2, '0')}-01`;
-    const periodEnd = new Date(Date.UTC(year, month, 0));
-    const componentRequest = new sql.Request(transaction);
-    bindColumn(componentRequest, 'componentCode', componentCode, code);
-    const componentResult = await componentRequest.query(`
+    const periodEnd = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+    const componentResult = await client.query(`
       SELECT *
-      FROM ${tableIdentifier(TABLES.komponen_gaji)} WITH (UPDLOCK, HOLDLOCK)
-      WHERE ${quoteIdentifier(componentCode.name)} = @componentCode;
-    `);
-    if (componentResult.recordset.length !== 1) {
+      FROM ${tableIdentifier(TABLES.komponen_gaji)}
+      WHERE ${quoteIdentifier(componentCode.name)} = $1
+      FOR SHARE
+    `, [code]);
+    if (componentResult.rows.length !== 1) {
       throw new ApiError(409, `Komponen ${code} harus tersedia tepat satu kali pada master komponen gaji.`, 'THR_COMPONENT_NOT_CONFIGURED');
     }
-    const component = componentResult.recordset[0];
+    const component = componentResult.rows[0];
     const bpjsValue = component[componentBpjs.name];
     const bpjsExcluded = bpjsValue === false || bpjsValue === 0 ||
       (typeof bpjsValue === 'string' && ['0', 'false'].includes(bpjsValue.trim().toLowerCase()));
@@ -750,185 +597,136 @@ router.post('/payroll/apply-thr', asyncRoute(async (req, res) => {
       );
     }
 
-    const request = new sql.Request(transaction);
-    bindColumn(request, 'periodId', periodKey, periodId);
-    request.input('periodEnd', sql.Date, periodEnd);
-    request.input('effectiveDate', sql.Date, new Date(`${effectiveDate}T00:00:00.000Z`));
-    bindColumn(request, 'thrComponentId', componentKey, component[componentKey.name]);
-    const statusFilter = `AND UPPER(LTRIM(RTRIM(employee.${quoteIdentifier(employeeStatus.name)}))) = 'AKTIF'`;
-    const activeFilter = employeeActive
-      ? `AND employee.${quoteIdentifier(employeeActive.name)} = 1`
+    const activeEmployeeFilter = employeeActive
+      ? `AND employee.${quoteIdentifier(employeeActive.name)} = TRUE`
       : '';
     const religionFilter = thrType === 'MUSLIM'
-      ? `UPPER(LTRIM(RTRIM(employee.${quoteIdentifier(employeeReligion.name)}))) = 'ISLAM'`
-      : `employee.${quoteIdentifier(employeeReligion.name)} IS NOT NULL AND UPPER(LTRIM(RTRIM(employee.${quoteIdentifier(employeeReligion.name)}))) <> 'ISLAM'`;
-    const monthlyWageExpression = `
-      CONVERT(DECIMAL(19, 4), ISNULL(SUM(CASE
-        WHEN UPPER(LTRIM(RTRIM(salary_component.${quoteIdentifier(componentType.name)}))) = 'PENGHASILAN'
-          AND (
-            UPPER(LTRIM(RTRIM(salary_component.${quoteIdentifier(componentCode.name)}))) = 'GAPOK'
-            OR UPPER(LTRIM(RTRIM(salary_component.${quoteIdentifier(componentNature.name)}))) = 'TETAP'
-          )
-        THEN structure.${quoteIdentifier(structureAmount.name)}
-        ELSE CONVERT(DECIMAL(19, 4), 0)
-      END), 0))`;
-    const employeeActiveJoin = activeFilter;
-    const tariffColumnList = structureTariff ? `, ${quoteIdentifier(structureTariff.name)}` : '';
-    const tariffValueList = structureTariff ? ', NULL' : '';
-    const tariffUpdate = structureTariff ? `, ${quoteIdentifier(structureTariff.name)} = NULL` : '';
-    const processingResult = await request.query(`
-      SET NOCOUNT ON;
-
-      DECLARE @currentStatus VARCHAR(20);
-      SELECT @currentStatus = ${quoteIdentifier(periodStatus.name)}
-      FROM ${tableIdentifier(TABLES.periode_payroll)} WITH (UPDLOCK, HOLDLOCK)
-      WHERE ${quoteIdentifier(periodKey.name)} = @periodId;
-      IF @currentStatus IS NULL
-        THROW 51000, 'Periode payroll tidak ditemukan.', 1;
-      IF UPPER(LTRIM(RTRIM(@currentStatus))) NOT IN ('DRAFT', 'CALCULATED')
-        THROW 51001, 'Periode payroll tidak lagi dapat menerima THR.', 1;
-
-      DECLARE @thr_values TABLE (
-        [id_karyawan] INT NOT NULL PRIMARY KEY,
-        [upah_bulanan] DECIMAL(19, 4) NOT NULL,
-        [masa_kerja_bulan] INT NOT NULL,
-        [nominal_thr] DECIMAL(19, 2) NOT NULL
-      );
-
-      ;WITH eligible AS (
-        SELECT
-          employee.${quoteIdentifier(employeeKey.name)} AS [id_karyawan],
-          employee.${quoteIdentifier(employeeStartDate.name)} AS [tanggal_masuk],
-          ${monthlyWageExpression} AS [upah_bulanan]
-        FROM ${tableIdentifier(TABLES.karyawan)} AS employee
-        LEFT JOIN ${tableIdentifier(TABLES.struktur_gaji_karyawan)} AS structure
-          ON structure.${quoteIdentifier(structureEmployee.name)} = employee.${quoteIdentifier(employeeKey.name)}
-          AND structure.${quoteIdentifier(structureActive.name)} = 1
-          AND structure.${quoteIdentifier(structureEffectiveDate.name)} <= @periodEnd
-        LEFT JOIN ${tableIdentifier(TABLES.komponen_gaji)} AS salary_component
-          ON salary_component.${quoteIdentifier(componentKey.name)} = structure.${quoteIdentifier(structureComponent.name)}
-        WHERE ${religionFilter}
-          ${statusFilter}
-          ${employeeActiveJoin}
-        GROUP BY employee.${quoteIdentifier(employeeKey.name)}, employee.${quoteIdentifier(employeeStartDate.name)}
-      ),
-      tenure AS (
-        SELECT
-          [id_karyawan],
-          [upah_bulanan],
-          DATEDIFF(MONTH, [tanggal_masuk], @periodEnd)
-            - CASE
-                WHEN DATEADD(MONTH, DATEDIFF(MONTH, [tanggal_masuk], @periodEnd), [tanggal_masuk]) > @periodEnd
-                THEN 1 ELSE 0
-              END AS [masa_kerja_bulan]
-        FROM eligible
-      )
-      INSERT INTO @thr_values (
-        [id_karyawan],
-        [upah_bulanan],
-        [masa_kerja_bulan],
-        [nominal_thr]
-      )
+      ? `UPPER(BTRIM(employee.${quoteIdentifier(employeeReligion.name)}::text)) = 'ISLAM'`
+      : `employee.${quoteIdentifier(employeeReligion.name)} IS NOT NULL AND UPPER(BTRIM(employee.${quoteIdentifier(employeeReligion.name)}::text)) <> 'ISLAM'`;
+    const rowsResult = await client.query(`
       SELECT
-        [id_karyawan],
-        [upah_bulanan],
-        [masa_kerja_bulan],
-        CONVERT(DECIMAL(19, 2), ROUND(
-          [upah_bulanan] * CASE WHEN [masa_kerja_bulan] >= 12 THEN 1.0 ELSE [masa_kerja_bulan] / 12.0 END,
-          2
-        )) AS [nominal_thr]
-      FROM tenure;
+        employee.${quoteIdentifier(employeeKey.name)} AS "id_karyawan",
+        employee.${quoteIdentifier(employeeStartDate.name)} AS "tanggal_masuk",
+        COALESCE(SUM(
+          CASE
+            WHEN UPPER(BTRIM(salary_component.${quoteIdentifier(componentType.name)}::text)) = 'PENGHASILAN'
+              AND (
+                UPPER(BTRIM(salary_component.${quoteIdentifier(componentCode.name)}::text)) = 'GAPOK'
+                OR UPPER(BTRIM(salary_component.${quoteIdentifier(componentNature.name)}::text)) = 'TETAP'
+              )
+            THEN structure.${quoteIdentifier(structureAmount.name)}
+            ELSE 0
+          END
+        ), 0)::numeric(19, 4) AS "upah_bulanan"
+      FROM ${tableIdentifier(TABLES.karyawan)} AS employee
+      LEFT JOIN ${tableIdentifier(TABLES.struktur_gaji_karyawan)} AS structure
+        ON structure.${quoteIdentifier(structureEmployee.name)} = employee.${quoteIdentifier(employeeKey.name)}
+        AND structure.${quoteIdentifier(structureActive.name)} = TRUE
+        AND structure.${quoteIdentifier(structureEffectiveDate.name)} <= $1::date
+      LEFT JOIN ${tableIdentifier(TABLES.komponen_gaji)} AS salary_component
+        ON salary_component.${quoteIdentifier(componentKey.name)} = structure.${quoteIdentifier(structureComponent.name)}
+      WHERE ${religionFilter}
+        AND UPPER(BTRIM(employee.${quoteIdentifier(employeeStatus.name)}::text)) = 'AKTIF'
+        ${activeEmployeeFilter}
+      GROUP BY employee.${quoteIdentifier(employeeKey.name)}, employee.${quoteIdentifier(employeeStartDate.name)}
+    `, [periodEnd]);
 
-      IF EXISTS (
-        SELECT 1 FROM @thr_values
-        WHERE [masa_kerja_bulan] >= 1 AND [upah_bulanan] <= 0
-      )
-        THROW 51002, 'Ada karyawan aktif tanpa gaji pokok atau tunjangan tetap yang dapat dijadikan dasar THR.', 1;
-
-      DELETE FROM @thr_values WHERE [masa_kerja_bulan] < 1;
-
-      IF EXISTS (
-        SELECT structure.${quoteIdentifier(structureEmployee.name)}
-        FROM ${tableIdentifier(TABLES.struktur_gaji_karyawan)} AS structure WITH (UPDLOCK, HOLDLOCK)
-        INNER JOIN @thr_values AS thr
-          ON thr.[id_karyawan] = structure.${quoteIdentifier(structureEmployee.name)}
-        WHERE structure.${quoteIdentifier(structureComponent.name)} = @thrComponentId
-          AND structure.${quoteIdentifier(structureEffectiveDate.name)} >= @effectiveDate
-          AND structure.${quoteIdentifier(structureEffectiveDate.name)} < DATEADD(MONTH, 1, @effectiveDate)
-        GROUP BY structure.${quoteIdentifier(structureEmployee.name)}
-        HAVING COUNT(*) > 1
-      )
-        THROW 51003, 'Ditemukan baris THR ganda yang sudah ada. Periksa struktur gaji sebelum mencoba lagi.', 1;
-
-      UPDATE structure WITH (UPDLOCK, HOLDLOCK)
-      SET ${quoteIdentifier(structureAmount.name)} = thr.[nominal_thr],
-          ${quoteIdentifier(structureActive.name)} = 1,
-          ${quoteIdentifier(structureEffectiveDate.name)} = @effectiveDate${tariffUpdate}
-      FROM ${tableIdentifier(TABLES.struktur_gaji_karyawan)} AS structure
-      INNER JOIN @thr_values AS thr
-        ON thr.[id_karyawan] = structure.${quoteIdentifier(structureEmployee.name)}
-      WHERE structure.${quoteIdentifier(structureComponent.name)} = @thrComponentId
-        AND structure.${quoteIdentifier(structureEffectiveDate.name)} >= @effectiveDate
-        AND structure.${quoteIdentifier(structureEffectiveDate.name)} < DATEADD(MONTH, 1, @effectiveDate);
-      DECLARE @updatedCount INT = @@ROWCOUNT;
-
-      INSERT INTO ${tableIdentifier(TABLES.struktur_gaji_karyawan)} (
-        ${quoteIdentifier(structureEmployee.name)},
-        ${quoteIdentifier(structureComponent.name)},
-        ${quoteIdentifier(structureAmount.name)},
-        ${quoteIdentifier(structureEffectiveDate.name)},
-        ${quoteIdentifier(structureActive.name)}${tariffColumnList}
-      )
-      SELECT
-        thr.[id_karyawan],
-        @thrComponentId,
-        thr.[nominal_thr],
-        @effectiveDate,
-        1${tariffValueList}
-      FROM @thr_values AS thr
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM ${tableIdentifier(TABLES.struktur_gaji_karyawan)} AS existing WITH (UPDLOCK, HOLDLOCK)
-        WHERE existing.${quoteIdentifier(structureEmployee.name)} = thr.[id_karyawan]
-          AND existing.${quoteIdentifier(structureComponent.name)} = @thrComponentId
-          AND existing.${quoteIdentifier(structureEffectiveDate.name)} >= @effectiveDate
-          AND existing.${quoteIdentifier(structureEffectiveDate.name)} < DATEADD(MONTH, 1, @effectiveDate)
+    let updatedCount = 0;
+    let insertedCount = 0;
+    for (const employee of rowsResult.rows) {
+      const tenureResult = await client.query(`
+        SELECT (
+          EXTRACT(YEAR FROM age($1::date, $2::date)) * 12
+          + EXTRACT(MONTH FROM age($1::date, $2::date))
+        )::int AS months
+      `, [periodEnd, employee.tanggal_masuk]);
+      const fullMonths = Math.max(0, Number(tenureResult.rows[0].months));
+      if (fullMonths < 1) continue;
+      const monthlyWage = String(employee.upah_bulanan);
+      if (!Number.isFinite(Number(monthlyWage)) || Number(monthlyWage) <= 0) {
+        throw new ApiError(409, `Karyawan ${employee.id_karyawan} tidak memiliki gaji pokok atau tunjangan tetap untuk dasar THR.`, 'THR_WAGE_NOT_CONFIGURED');
+      }
+      const amountResult = await client.query(
+        'SELECT ROUND($1::numeric * LEAST($2::integer, 12) / 12, 2) AS amount',
+        [monthlyWage, fullMonths],
       );
-      DECLARE @insertedCount INT = @@ROWCOUNT;
-      DECLARE @eligibleCount INT;
-      SELECT @eligibleCount = COUNT(*) FROM @thr_values;
+      const amount = amountResult.rows[0].amount;
+      const existing = await client.query(`
+        SELECT *
+        FROM ${tableIdentifier(TABLES.struktur_gaji_karyawan)}
+        WHERE ${quoteIdentifier(structureEmployee.name)} = $1
+          AND ${quoteIdentifier(structureComponent.name)} = $2
+          AND ${quoteIdentifier(structureEffectiveDate.name)} >= $3::date
+          AND ${quoteIdentifier(structureEffectiveDate.name)} < ($3::date + INTERVAL '1 month')
+        FOR UPDATE
+      `, [employee.id_karyawan, component[componentKey.name], effectiveDate]);
+      if (existing.rows.length > 1) {
+        throw new ApiError(409, `Ditemukan baris THR ganda untuk karyawan ${employee.id_karyawan} pada periode ini.`, 'DUPLICATE_THR_ROWS');
+      }
+      if (existing.rows[0]) {
+        const assignments = [
+          `${quoteIdentifier(structureAmount.name)} = $1`,
+          `${quoteIdentifier(structureEffectiveDate.name)} = $2`,
+          `${quoteIdentifier(structureActive.name)} = TRUE`,
+        ];
+        if (structureTariff) assignments.push(`${quoteIdentifier(structureTariff.name)} = NULL`);
+        await client.query(`
+          UPDATE ${tableIdentifier(TABLES.struktur_gaji_karyawan)}
+          SET ${assignments.join(', ')}
+          WHERE ${quoteIdentifier(structureKey.name)} = $3
+        `, [amount, effectiveDate, existing.rows[0][structureKey.name]]);
+        updatedCount += 1;
+      } else {
+        const names = [
+          quoteIdentifier(structureEmployee.name),
+          quoteIdentifier(structureComponent.name),
+          quoteIdentifier(structureAmount.name),
+          quoteIdentifier(structureEffectiveDate.name),
+          quoteIdentifier(structureActive.name),
+        ];
+        if (structureTariff) names.push(quoteIdentifier(structureTariff.name));
+        const insertValues = [employee.id_karyawan, component[componentKey.name], amount, effectiveDate, true];
+        const placeholders = insertValues.map((_, index) => `$${index + 1}`);
+        if (structureTariff) placeholders.push('NULL');
+        await client.query(`
+          INSERT INTO ${tableIdentifier(TABLES.struktur_gaji_karyawan)} (${names.join(', ')})
+          VALUES (${placeholders.join(', ')})
+        `, insertValues);
+        insertedCount += 1;
+      }
+    }
 
-      IF UPPER(LTRIM(RTRIM(@currentStatus))) = 'CALCULATED'
-        EXEC dbo.sp_hitung_payroll_bulanan @p_id_periode = @periodId;
-
-      SELECT @eligibleCount AS [karyawan_diproses],
-        @insertedCount AS [baris_ditambahkan],
-        @updatedCount AS [baris_diperbarui],
-        CONVERT(BIT, CASE WHEN @currentStatus = 'CALCULATED' THEN 1 ELSE 0 END) AS [payroll_dihitung_ulang];
-    `);
-    await transaction.commit();
-    transactionCompleted = true;
-
-    const counts = processingResult.recordset[0] || {};
+    if (payrollStatus === 'CALCULATED') {
+      await client.query(`CALL ${routineIdentifier('sp_hitung_payroll_bulanan')}($1)`, [periodId]);
+    }
+    await client.query('COMMIT');
+    const counts = {
+      karyawan_diproses: rowsResult.rows.length,
+      baris_ditambahkan: insertedCount,
+      baris_diperbarui: updatedCount,
+      payroll_dihitung_ulang: payrollStatus === 'CALCULATED',
+    };
+    const groupLabel = thrType === 'MUSLIM' ? 'Muslim' : 'Non-Muslim';
     const message = payrollStatus === 'CALCULATED'
-      ? `THR ${thrType === 'MUSLIM' ? 'Muslim' : 'Non-Muslim'} diterapkan ke ${counts.karyawan_diproses || 0} karyawan. Payroll dihitung ulang.`
-      : `THR ${thrType === 'MUSLIM' ? 'Muslim' : 'Non-Muslim'} diterapkan ke ${counts.karyawan_diproses || 0} karyawan. Jalankan kalkulasi payroll untuk memperbarui hasil periode DRAFT.`;
+      ? `THR ${groupLabel} diterapkan ke ${counts.karyawan_diproses} karyawan. Payroll dihitung ulang.`
+      : `THR ${groupLabel} diterapkan ke ${counts.karyawan_diproses} karyawan. Jalankan kalkulasi payroll untuk memperbarui hasil periode DRAFT.`;
     res.json({ data: counts, message });
   } catch (error) {
-    if (!transactionCompleted) await transaction.rollback();
+    await client.query('ROLLBACK');
     throw error;
+  } finally {
+    client.release();
   }
 }));
 
 router.post('/payroll/hitung/:id_periode', asyncRoute(async (req, res) => {
   const columns = await getColumns(TABLES.periode_payroll);
   const periodKey = getPrimaryKey(columns, getIdCandidates(TABLES.periode_payroll));
-  const request = (await poolPromise).request();
-  bindColumn(request, 'periodId', periodKey, req.params.id_periode);
-  const result = await request.query(
-    'EXEC dbo.sp_hitung_payroll_bulanan @p_id_periode = @periodId;',
+  const result = await pool.query(
+    `CALL ${routineIdentifier('sp_hitung_payroll_bulanan')}($1)`,
+    [normalizeValue(periodKey, req.params.id_periode)],
   );
-  res.json({ data: result.recordset || [], message: 'Proses kalkulasi payroll selesai.' });
+  res.json({ data: result.rows, message: 'Proses kalkulasi payroll selesai.' });
 }));
 
 router.get('/payroll/detail/:id_periode', asyncRoute(async (req, res) => {
@@ -960,14 +758,12 @@ router.get('/payroll/detail/:id_periode', asyncRoute(async (req, res) => {
   }
 
   const select = ['payroll.*'];
-  if (employeeName) select.push(`employee.${quoteIdentifier(employeeName.name)} AS [nama_karyawan]`);
-  if (employeeNumber) select.push(`employee.${quoteIdentifier(employeeNumber.name)} AS [nomor_karyawan]`);
-  if (departmentName) select.push(`department.${quoteIdentifier(departmentName.name)} AS [nama_departemen]`);
-  if (positionName) select.push(`position.${quoteIdentifier(positionName.name)} AS [nama_jabatan]`);
+  if (employeeName) select.push(`employee.${quoteIdentifier(employeeName.name)} AS "nama_karyawan"`);
+  if (employeeNumber) select.push(`employee.${quoteIdentifier(employeeNumber.name)} AS "nomor_karyawan"`);
+  if (departmentName) select.push(`department.${quoteIdentifier(departmentName.name)} AS "nama_departemen"`);
+  if (positionName) select.push(`position.${quoteIdentifier(positionName.name)} AS "nama_jabatan"`);
 
   const periodKey = getPrimaryKey(await getColumns(TABLES.periode_payroll), getIdCandidates(TABLES.periode_payroll));
-  const request = (await poolPromise).request();
-  bindColumn(request, 'periodId', periodKey, req.params.id_periode);
   const query = `
     SELECT ${select.join(', ')}
     FROM ${tableIdentifier(TABLES.detail_payroll)} AS payroll
@@ -977,10 +773,10 @@ router.get('/payroll/detail/:id_periode', asyncRoute(async (req, res) => {
       ON department.${quoteIdentifier(departmentKey.name)} = employee.${quoteIdentifier(employeeDepartmentColumn.name)}
     LEFT JOIN ${tableIdentifier(TABLES.jabatan)} AS position
       ON position.${quoteIdentifier(positionKey.name)} = employee.${quoteIdentifier(employeePositionColumn.name)}
-    WHERE payroll.${quoteIdentifier(periodColumn.name)} = @periodId;
+    WHERE payroll.${quoteIdentifier(periodColumn.name)} = $1
   `;
-  const result = await request.query(query);
-  res.json({ data: result.recordset });
+  const result = await pool.query(query, [normalizeValue(periodKey, req.params.id_periode)]);
+  res.json({ data: result.rows });
 }));
 
 router.post('/payroll/approve/:id_periode', asyncRoute(async (req, res) => {
@@ -991,36 +787,25 @@ router.post('/payroll/approve/:id_periode', asyncRoute(async (req, res) => {
     throw new ApiError(500, 'Kolom status payroll tidak ditemukan pada periode_payroll.', 'SCHEMA_MISMATCH');
   }
 
-  const pool = await poolPromise;
-  const checkRequest = pool.request();
-  bindColumn(checkRequest, 'periodId', periodKey, req.params.id_periode);
-  const current = await checkRequest.query(
-    `SELECT ${quoteIdentifier(statusColumn.name)} AS [status] FROM ${tableIdentifier(TABLES.periode_payroll)} WHERE ${quoteIdentifier(periodKey.name)} = @periodId;`,
-  );
-  if (!current.recordset[0]) throw new ApiError(404, 'Periode payroll tidak ditemukan.', 'RECORD_NOT_FOUND');
-  const status = String(current.recordset[0].status).toUpperCase();
-  if (!['CALCULATED', 'REVIEWED'].includes(status)) {
-    throw new ApiError(409, `Periode berstatus ${status} tidak dapat disetujui. Hitung dan review payroll terlebih dahulu.`, 'INVALID_TRANSITION');
-  }
-
-  const request = pool.request();
-  bindColumn(request, 'periodId', periodKey, req.params.id_periode);
-  const result = await request.query(`
-    DECLARE @approved TABLE ([periodId] ${sqlTypeDeclaration(periodKey)});
+  const id = normalizeValue(periodKey, req.params.id_periode);
+  const result = await pool.query(`
     UPDATE ${tableIdentifier(TABLES.periode_payroll)}
     SET ${quoteIdentifier(statusColumn.name)} = 'APPROVED'
-    OUTPUT INSERTED.${quoteIdentifier(periodKey.name)} INTO @approved ([periodId])
-    WHERE ${quoteIdentifier(periodKey.name)} = @periodId
-      AND ${quoteIdentifier(statusColumn.name)} IN ('CALCULATED', 'REVIEWED');
-    SELECT period.*
-    FROM ${tableIdentifier(TABLES.periode_payroll)} AS period
-    INNER JOIN @approved AS approved ON approved.[periodId] = period.${quoteIdentifier(periodKey.name)};
-  `);
-  if (!result.recordset[0]) {
-    throw new ApiError(409, 'Status periode berubah sebelum persetujuan. Muat ulang data lalu coba kembali.', 'CONCURRENT_UPDATE');
+    WHERE ${quoteIdentifier(periodKey.name)} = $1
+      AND UPPER(${quoteIdentifier(statusColumn.name)}::text) IN ('CALCULATED', 'REVIEWED')
+    RETURNING *
+  `, [id]);
+  if (!result.rows[0]) {
+    const current = await pool.query(
+      `SELECT ${quoteIdentifier(statusColumn.name)} AS "status" FROM ${tableIdentifier(TABLES.periode_payroll)} WHERE ${quoteIdentifier(periodKey.name)} = $1`,
+      [id],
+    );
+    if (!current.rows[0]) throw new ApiError(404, 'Periode payroll tidak ditemukan.', 'RECORD_NOT_FOUND');
+    const status = String(current.rows[0].status).toUpperCase();
+    throw new ApiError(409, `Periode berstatus ${status} tidak dapat disetujui. Hitung dan review payroll terlebih dahulu.`, 'INVALID_TRANSITION');
   }
   res.json({
-    data: result.recordset[0],
+    data: result.rows[0],
     message: 'Payroll disetujui. Trigger database akan menerbitkan slip gaji jika konfigurasinya tersedia.',
   });
 }));
@@ -1050,35 +835,31 @@ router.get('/slip-gaji/:id_karyawan', asyncRoute(async (req, res) => {
     if (!viewNumberColumn || !employeeNumberColumn) {
       throw new ApiError(500, 'View slip tidak dapat dipetakan ke nomor karyawan.', 'SCHEMA_MISMATCH');
     }
-    const employeeRequest = (await poolPromise).request();
-    bindColumn(employeeRequest, 'employeeId', employeeKey, req.params.id_karyawan);
-    const employee = await employeeRequest.query(`
-      SELECT ${quoteIdentifier(employeeNumberColumn.name)} AS [employeeNumber]
+    const employee = await pool.query(`
+      SELECT ${quoteIdentifier(employeeNumberColumn.name)} AS "employeeNumber"
       FROM ${tableIdentifier(TABLES.karyawan)}
-      WHERE ${quoteIdentifier(employeeKey.name)} = @employeeId;
-    `);
-    if (!employee.recordset[0]) throw new ApiError(404, 'Karyawan tidak ditemukan.', 'RECORD_NOT_FOUND');
+      WHERE ${quoteIdentifier(employeeKey.name)} = $1
+    `, [normalizeValue(employeeKey, req.params.id_karyawan)]);
+    if (!employee.rows[0]) throw new ApiError(404, 'Karyawan tidak ditemukan.', 'RECORD_NOT_FOUND');
     filterColumn = viewNumberColumn;
-    employeeValue = employee.recordset[0].employeeNumber;
+    employeeValue = employee.rows[0].employeeNumber;
   }
-  const request = (await poolPromise).request();
-  bindColumn(request, 'employeeId', filterColumn, employeeValue);
-  const result = await request.query(
-    `SELECT * FROM ${tableIdentifier(view)} WHERE ${quoteIdentifier(filterColumn.name)} = @employeeId;`,
+  const result = await pool.query(
+    `SELECT * FROM ${tableIdentifier(view)} WHERE ${quoteIdentifier(filterColumn.name)} = $1`,
+    [employeeValue],
   );
-  res.json({ data: result.recordset });
+  res.json({ data: result.rows });
 }));
 
 router.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-  const number = Number(error.number);
   let status = error.status || 500;
-  if ([2601, 2627, 547].includes(number)) status = 409;
-  else if (number === 515 || number === 245 || number === 241) status = 400;
+  if (['23505', '23503', '40001', '40P01'].includes(error.code)) status = 409;
+  else if (['23502', '22P02', '22007', '22008', '22003', '22001'].includes(error.code)) status = 400;
 
   const message = error.status
     ? error.message
-    : error.code === 'EREQUEST' && error.message
+    : status < 500 && error.message
       ? error.message
       : 'Terjadi kesalahan saat memproses permintaan.';
   if (status >= 500) {
