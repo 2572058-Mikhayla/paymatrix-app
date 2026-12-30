@@ -3,7 +3,7 @@ require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { poolPromise } = require('./db');
+const { pool } = require('./db');
 const apiRouter = require('./routes/api');
 const {
   SESSION_TTL_HOURS,
@@ -26,7 +26,8 @@ const EMPLOYEE_STATUSES = new Set([
 ]);
 
 app.use(cors({
-  origin: ['http://localhost:3000', 'http://127.0.0.1:3000'],
+  origin: true,
+  credentials: true,
 }));
 app.use(express.json({ limit: '1mb' }));
 app.disable('x-powered-by');
@@ -49,13 +50,13 @@ function setSessionCookie(res, token) {
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
   res.setHeader(
     'Set-Cookie',
-    `paymatrix_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_HOURS * 60 * 60}${secure}`,
+    `paymatrix_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_HOURS * 60 * 60}${secure}`,
   );
 }
 
 function clearSessionCookie(res) {
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `paymatrix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`);
+  res.setHeader('Set-Cookie', `paymatrix_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
 }
 
 function validateEmployeeFields(req, res, next) {
@@ -169,13 +170,12 @@ app.use((error, req, res, next) => {
   if (error.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'Body JSON tidak valid.', code: 'INVALID_JSON' });
   }
-  console.error(`[server] ${req.method} ${req.path} ${error.code || 'ERROR'}`);
+  console.error(`[server] ${req.method} ${req.path} ${error.code || 'ERROR'}`, error.message);
   res.status(500).json({ error: 'Terjadi kesalahan pada server.', code: 'INTERNAL_ERROR' });
 });
 
 async function startServer() {
-  const pool = await poolPromise;
-  await pool.request().query('SELECT 1 AS database_connected;');
+  await pool.query('SELECT 1 AS database_connected;');
   await initializeAuth(pool);
 
   const port = Number(process.env.PORT || 3000);
@@ -184,8 +184,8 @@ async function startServer() {
   }
 
   return new Promise((resolve, reject) => {
-    const server = app.listen(port, '127.0.0.1', () => {
-      console.info(`PayMatrix aktif di http://localhost:${port}`);
+    const server = app.listen(port, '0.0.0.0', () => {
+      console.info(`PayMatrix aktif di port ${port}`);
       resolve(server);
     });
     server.once('error', reject);

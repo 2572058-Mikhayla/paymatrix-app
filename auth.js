@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { sql, poolPromise } = require('./db');
+const { pool } = require('./db');
 
 const SESSION_TTL_HOURS = 8;
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
@@ -37,37 +37,24 @@ async function verifyPassword(password, encoded) {
   return crypto.timingSafeEqual(actual, expected);
 }
 
-async function initializeAuth(pool) {
-  await pool.request().query(`
-    IF OBJECT_ID(N'dbo.users', N'U') IS NULL
-    BEGIN
-      CREATE TABLE dbo.users (
-        id_user INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_users PRIMARY KEY,
-        username VARCHAR(50) NOT NULL,
-        [password] VARCHAR(255) NOT NULL,
-        [role] VARCHAR(20) NOT NULL,
-        id_karyawan INT NULL,
-        CONSTRAINT UQ_users_username UNIQUE (username),
-        CONSTRAINT CK_users_role CHECK ([role] IN ('HR', 'FINANCE', 'KARYAWAN')),
-        CONSTRAINT FK_users_karyawan FOREIGN KEY (id_karyawan)
-          REFERENCES dbo.karyawan(id_karyawan)
-      );
-    END;
+async function initializeAuth(dbPool = pool) {
+  await dbPool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id_user SERIAL PRIMARY KEY,
+      username VARCHAR(50) NOT NULL UNIQUE,
+      password VARCHAR(255) NOT NULL,
+      role VARCHAR(20) NOT NULL CHECK (role IN ('HR', 'FINANCE', 'KARYAWAN')),
+      id_karyawan INT NULL
+    );
 
-    IF OBJECT_ID(N'dbo.user_sessions', N'U') IS NULL
-    BEGIN
-      CREATE TABLE dbo.user_sessions (
-        id_session BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_user_sessions PRIMARY KEY,
-        id_user INT NOT NULL,
-        token_hash CHAR(64) NOT NULL,
-        created_at DATETIME2(0) NOT NULL CONSTRAINT DF_user_sessions_created_at DEFAULT SYSUTCDATETIME(),
-        expires_at DATETIME2(0) NOT NULL,
-        revoked_at DATETIME2(0) NULL,
-        CONSTRAINT FK_user_sessions_users FOREIGN KEY (id_user)
-          REFERENCES dbo.users(id_user) ON DELETE CASCADE,
-        CONSTRAINT UQ_user_sessions_token_hash UNIQUE (token_hash)
-      );
-    END;
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      id_session BIGSERIAL PRIMARY KEY,
+      id_user INT NOT NULL REFERENCES users(id_user) ON DELETE CASCADE,
+      token_hash CHAR(64) NOT NULL UNIQUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      revoked_at TIMESTAMPTZ NULL
+    );
   `);
 
   const demoUsers = [
@@ -79,21 +66,14 @@ async function initializeAuth(pool) {
   ];
 
   for (const user of demoUsers) {
-    const existing = await pool.request()
-      .input('username', sql.VarChar(50), user.username)
-      .query('SELECT 1 AS found FROM dbo.users WHERE username = @username;');
-    if (existing.recordset.length) continue;
+    const existing = await dbPool.query('SELECT 1 FROM users WHERE username = $1;', [user.username]);
+    if (existing.rows.length) continue;
 
     const passwordHash = await hashPassword(user.password);
-    await pool.request()
-      .input('username', sql.VarChar(50), user.username)
-      .input('password', sql.VarChar(255), passwordHash)
-      .input('role', sql.VarChar(20), user.role)
-      .input('id_karyawan', sql.Int, user.id_karyawan)
-      .query(`
-        INSERT INTO dbo.users (username, [password], [role], id_karyawan)
-        VALUES (@username, @password, @role, @id_karyawan);
-      `);
+    await dbPool.query(
+      'INSERT INTO users (username, password, role, id_karyawan) VALUES ($1, $2, $3, $4);',
+      [user.username, passwordHash, user.role, user.id_karyawan],
+    );
   }
 }
 
@@ -108,34 +88,24 @@ function publicUser(row) {
 }
 
 async function verifyCredentials(username, password) {
-  const pool = await poolPromise;
-  const result = await pool.request()
-    .input('username', sql.VarChar(50), username)
-    .query(`
-      SELECT u.id_user, u.username, u.[password], u.[role], u.id_karyawan,
-        k.nama_lengkap AS display_name
-      FROM dbo.users AS u
-      LEFT JOIN dbo.karyawan AS k ON k.id_karyawan = u.id_karyawan
-      WHERE u.username = @username;
-    `);
-  const row = result.recordset[0];
+  const result = await pool.query(
+    `SELECT id_user, username, password, role, id_karyawan, username AS display_name
+     FROM users WHERE username = $1;`,
+    [username],
+  );
+  const row = result.rows[0];
   if (!row || !(await verifyPassword(password, row.password))) return null;
   return publicUser(row);
 }
 
 async function createSession(user) {
-  const pool = await poolPromise;
   const token = crypto.randomBytes(32).toString('base64url');
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 60 * 60 * 1000);
-  await pool.request()
-    .input('id_user', sql.Int, user.id_user)
-    .input('token_hash', sql.Char(64), tokenHash)
-    .input('expires_at', sql.DateTime2, expiresAt)
-    .query(`
-      INSERT INTO dbo.user_sessions (id_user, token_hash, expires_at)
-      VALUES (@id_user, @token_hash, @expires_at);
-    `);
+  await pool.query(
+    'INSERT INTO user_sessions (id_user, token_hash, expires_at) VALUES ($1, $2, $3);',
+    [user.id_user, tokenHash, expiresAt],
+  );
   return { token, expiresAt };
 }
 
@@ -165,20 +135,14 @@ async function authenticate(req, res, next) {
 
   try {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    const pool = await poolPromise;
-    const result = await pool.request()
-      .input('token_hash', sql.Char(64), tokenHash)
-      .query(`
-        SELECT s.id_session, u.id_user, u.username, u.[role], u.id_karyawan,
-          k.nama_lengkap AS display_name
-        FROM dbo.user_sessions AS s
-        INNER JOIN dbo.users AS u ON u.id_user = s.id_user
-        LEFT JOIN dbo.karyawan AS k ON k.id_karyawan = u.id_karyawan
-        WHERE s.token_hash = @token_hash
-          AND s.revoked_at IS NULL
-          AND s.expires_at > SYSUTCDATETIME();
-      `);
-    const row = result.recordset[0];
+    const result = await pool.query(
+      `SELECT s.id_session, u.id_user, u.username, u.role, u.id_karyawan, u.username AS display_name
+       FROM user_sessions AS s
+       INNER JOIN users AS u ON u.id_user = s.id_user
+       WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > NOW();`,
+      [tokenHash],
+    );
+    const row = result.rows[0];
     if (!row) {
       return res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir. Silakan login kembali.', code: 'UNAUTHENTICATED' });
     }
@@ -229,14 +193,10 @@ function authorizeApiRequest(req, res, next) {
 }
 
 async function revokeSession(sessionId) {
-  const pool = await poolPromise;
-  await pool.request()
-    .input('id_session', sql.BigInt, sessionId)
-    .query(`
-      UPDATE dbo.user_sessions
-      SET revoked_at = SYSUTCDATETIME()
-      WHERE id_session = @id_session AND revoked_at IS NULL;
-    `);
+  await pool.query(
+    'UPDATE user_sessions SET revoked_at = NOW() WHERE id_session = $1 AND revoked_at IS NULL;',
+    [sessionId],
+  );
 }
 
 module.exports = {
