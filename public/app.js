@@ -465,6 +465,13 @@
     }[normalizedName] || titleFromKey(name));
     const fieldValue = value === null || value === undefined ? '' : String(value).slice(0, type === 'date' ? 10 : undefined);
     const selectClass = 'w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50';
+    const activeStatusFields = ['status_aktif', 'status_bpjs_kesehatan', 'status_bpjs_tk'];
+    if (activeStatusFields.includes(normalizedName)) {
+      const selectedValue = value === null || value === undefined
+        ? ''
+        : isChecked(value) ? 'true' : 'false';
+      return `<label class="block"><span class="mb-1.5 block text-xs font-semibold text-slate-600">${label}</span><select data-column="${escapeHtml(name)}" data-nullable="${column.nullable}" ${required ? 'required' : ''} class="${selectClass}"><option value="" disabled ${selectedValue ? '' : 'selected'}>Pilih ${label.toLowerCase()}</option><option value="true" ${selectedValue === 'true' ? 'selected' : ''}>Aktif</option><option value="false" ${selectedValue === 'false' ? 'selected' : ''}>Tidak Aktif</option></select></label>`;
+    }
     const lookupType = {
       id_departemen: 'departemen',
       department_id: 'departemen',
@@ -582,6 +589,10 @@
         const name = input.dataset.column;
         if (input.type === 'checkbox') {
           body[name] = input.checked === true;
+          return;
+        }
+        if (['status_aktif', 'status_bpjs_kesehatan', 'status_bpjs_tk'].includes(name.toLowerCase())) {
+          body[name] = input.value === 'true';
           return;
         }
         if (editing) body[name] = input.value === '' && input.dataset.nullable === 'true' ? null : input.value;
