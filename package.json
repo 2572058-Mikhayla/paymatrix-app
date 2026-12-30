@@ -1,0 +1,16 @@
+{
+  "name": "paymatrix-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.1",
+    "express": "^5.2.1",
+    "mssql": "^12.8.3",
+    "msnodesqlv8": "^6.3.0"
+  }
+}
